@@ -1,0 +1,326 @@
+name: CD
+run-name: CD
+
+on:
+  workflow_run:
+    workflows: ["DevSecOps Pipeline"]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  preflight:
+    name: Preflight Checks
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GITOPS_REPO: SAMJOYAP/gitops
+      APP_NAME: java-srping-2
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      GITOPS_REPO_TOKEN: ${{ secrets.GITOPS_REPO_TOKEN }}
+    steps:
+      - name: Validate required secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in AWS_REGION AWS_ROLE_ARN GITOPS_REPO_TOKEN; do
+            if [ -z "${!key:-}" ]; then
+              echo "Missing required secret: ${key}"
+              exit 1
+            fi
+          done
+
+      - name: Validate GitOps repository access
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-remote "https://x-access-token:${GITOPS_REPO_TOKEN}@github.com/${GITOPS_REPO}.git" HEAD >/dev/null
+
+      - name: Validate app directory state in GitOps repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://x-access-token:${GITOPS_REPO_TOKEN}@github.com/${GITOPS_REPO}.git" gitops-repo
+          if [ -d "gitops-repo/apps/${APP_NAME}" ]; then
+            echo "GitOps app path exists: apps/${APP_NAME} (update mode)"
+          else
+            echo "GitOps app path does not exist yet: apps/${APP_NAME} (bootstrap mode)"
+          fi
+
+  deploy-gitops:
+    name: Deploy via GitOps
+    if: github.event.workflow_run.conclusion == 'success'
+    needs: preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      ECR_REPOSITORY: ${{ github.event.repository.name }}
+      GITOPS_REPO: SAMJOYAP/gitops
+      APP_NAME: java-srping-2
+      APP_HOST: java-srping-2.already11.cloud
+      IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+      TARGET_EKS_CLUSTER: ALREADY11-EKS
+      HUB_EKS_CLUSTER: sesac-ref-impl
+      ACM_CERTIFICATE_ARN: arn:aws:acm:ap-northeast-2:710232982381:certificate/301bfe52-70a7-4470-8dbf-e689f4881034
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve image URI from security pipeline output tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          DIGEST="$(aws ecr describe-images \
+            --repository-name "${ECR_REPOSITORY}" \
+            --image-ids imageTag="${IMAGE_TAG}" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)"
+          IMAGE_URI="${REGISTRY}/${ECR_REPOSITORY}@${DIGEST}"
+
+          echo "IMAGE_URI=${IMAGE_URI}" >> "$GITHUB_ENV"
+
+      - name: Checkout GitOps repo
+        uses: actions/checkout@v4
+        with:
+          repository: SAMJOYAP/gitops
+          token: ${{ secrets.GITOPS_REPO_TOKEN }}
+          ref: main
+          path: gitops-repo
+
+      - name: Bootstrap app manifests in GitOps repo
+        shell: bash
+        run: |
+          APP_DIR="gitops-repo/apps/$APP_NAME"
+          MANIFEST_DIR="$APP_DIR/manifests"
+          mkdir -p "$MANIFEST_DIR"
+          ROOT_KUSTOMIZATION="gitops-repo/apps/kustomization.yaml"
+
+          if [ ! -f "$ROOT_KUSTOMIZATION" ]; then
+            cat > "$ROOT_KUSTOMIZATION" <<YAML
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+          YAML
+          fi
+
+          if ! grep -Eq "^[[:space:]]*-[[:space:]]+$APP_NAME$" "$ROOT_KUSTOMIZATION"; then
+            echo "  - $APP_NAME" >> "$ROOT_KUSTOMIZATION"
+          fi
+
+          if [ ! -f "$APP_DIR/kustomization.yaml" ]; then
+            cat > "$APP_DIR/kustomization.yaml" <<YAML
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - manifests/namespace.yaml
+            - manifests/service.yaml
+            - manifests/deployment.yaml
+            - manifests/ingress.yaml
+          YAML
+          fi
+
+          if [ ! -f "$MANIFEST_DIR/namespace.yaml" ]; then
+            cat > "$MANIFEST_DIR/namespace.yaml" <<YAML
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: $APP_NAME
+            labels:
+              app.kubernetes.io/name: $APP_NAME
+          YAML
+          fi
+
+          if [ ! -f "$MANIFEST_DIR/service.yaml" ]; then
+            cat > "$MANIFEST_DIR/service.yaml" <<YAML
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: $APP_NAME
+            namespace: $APP_NAME
+            labels:
+              app.kubernetes.io/name: $APP_NAME
+          spec:
+            selector:
+              app.kubernetes.io/name: $APP_NAME
+            ports:
+              - name: http
+                port: 80
+                targetPort: 8080
+                protocol: TCP
+            type: ClusterIP
+          YAML
+          fi
+
+          if [ ! -f "$MANIFEST_DIR/deployment.yaml" ]; then
+            cat > "$MANIFEST_DIR/deployment.yaml" <<YAML
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: $APP_NAME
+            namespace: $APP_NAME
+            labels:
+              app.kubernetes.io/name: $APP_NAME
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: $APP_NAME
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: $APP_NAME
+              spec:
+                containers:
+                  - name: app
+                    image: httpd:2.4-alpine
+                    imagePullPolicy: IfNotPresent
+                    ports:
+                      - containerPort: 8080
+                    resources:
+                      requests:
+                        cpu: 100m
+                        memory: 256Mi
+                      limits:
+                        cpu: 500m
+                        memory: 512Mi
+          YAML
+          fi
+
+          sed -i -E "s|(^[[:space:]]*targetPort:[[:space:]]*).*$|\\18080|" "$MANIFEST_DIR/service.yaml"
+          sed -i -E "s|(^[[:space:]]*containerPort:[[:space:]]*).*$|\\18080|" "$MANIFEST_DIR/deployment.yaml"
+
+          EFFECTIVE_ACM_CERTIFICATE_ARN="${ACM_CERTIFICATE_ARN:-}"
+          if [ -z "$EFFECTIVE_ACM_CERTIFICATE_ARN" ]; then
+            BASE_DOMAIN="${APP_HOST#*.}"
+            CERT_JSON="$(aws acm list-certificates \
+              --region "$AWS_REGION" \
+              --certificate-statuses ISSUED \
+              --output json)"
+            EXACT_ARN="$(echo "$CERT_JSON" | jq -r --arg host "$APP_HOST" '.CertificateSummaryList // [] | map(select((.DomainName // "" | ascii_downcase) == ($host | ascii_downcase))) | .[0].CertificateArn // empty')"
+            WILDCARD_ARN="$(echo "$CERT_JSON" | jq -r --arg wildcard "*.${BASE_DOMAIN}" '.CertificateSummaryList // [] | map(select((.DomainName // "" | ascii_downcase) == ($wildcard | ascii_downcase))) | .[0].CertificateArn // empty')"
+            ROOT_ARN="$(echo "$CERT_JSON" | jq -r --arg root "$BASE_DOMAIN" '.CertificateSummaryList // [] | map(select((.DomainName // "" | ascii_downcase) == ($root | ascii_downcase))) | .[0].CertificateArn // empty')"
+            EFFECTIVE_ACM_CERTIFICATE_ARN="${EXACT_ARN:-${WILDCARD_ARN:-$ROOT_ARN}}"
+            if [ -n "$EFFECTIVE_ACM_CERTIFICATE_ARN" ]; then
+              echo "Auto-mapped ACM certificate: $EFFECTIVE_ACM_CERTIFICATE_ARN"
+            fi
+          fi
+
+          if [ -n "$EFFECTIVE_ACM_CERTIFICATE_ARN" ]; then
+            cat > "$MANIFEST_DIR/ingress.yaml" <<YAML
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: $APP_NAME
+            namespace: $APP_NAME
+            annotations:
+              alb.ingress.kubernetes.io/scheme: internet-facing
+              alb.ingress.kubernetes.io/target-type: ip
+              alb.ingress.kubernetes.io/certificate-arn: $EFFECTIVE_ACM_CERTIFICATE_ARN
+              alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+              alb.ingress.kubernetes.io/ssl-redirect: '443'
+          spec:
+            ingressClassName: alb
+            rules:
+              - host: $APP_HOST
+                http:
+                  paths:
+                    - path: /
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: $APP_NAME
+                          port:
+                            number: 80
+          YAML
+          elif [ "$TARGET_EKS_CLUSTER" = "$HUB_EKS_CLUSTER" ]; then
+            cat > "$MANIFEST_DIR/ingress.yaml" <<YAML
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: $APP_NAME
+            namespace: $APP_NAME
+            annotations:
+              cert-manager.io/cluster-issuer: letsencrypt-prod
+          spec:
+            ingressClassName: nginx
+            rules:
+              - host: $APP_HOST
+                http:
+                  paths:
+                    - path: /
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: $APP_NAME
+                          port:
+                            number: 80
+            tls:
+              - hosts:
+                  - $APP_HOST
+                secretName: $APP_NAME-tls
+          YAML
+          else
+            echo "No ACM certificate mapped for host $APP_HOST. Provide ACM_CERTIFICATE_ARN or ensure ISSUED cert exists for exact/wildcard domain."
+            exit 1
+          fi
+
+      - name: Update GitOps deployment image tag
+        shell: bash
+        run: |
+          DEPLOYMENT_FILE="gitops-repo/apps/$APP_NAME/manifests/deployment.yaml"
+          sed -i -E "s|(^[[:space:]]*image:[[:space:]]*).*$|\\1$IMAGE_URI|" "$DEPLOYMENT_FILE"
+
+      - name: Check GitOps manifest changes
+        id: manifest_changes
+        shell: bash
+        run: |
+          if [ -z "$(git -C gitops-repo status --porcelain -- "apps/$APP_NAME")" ]; then
+            echo "No manifest changes detected."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git -C gitops-repo status --short -- "apps/$APP_NAME"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create pull request in GitOps repo
+        id: create_pr
+        if: steps.manifest_changes.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITOPS_REPO_TOKEN }}
+          path: gitops-repo
+          commit-message: "chore(cd): update java-srping-2 image tag [skip ci]"
+          title: "chore(cd): update java-srping-2 image tag"
+          body: |
+            Automated GitOps manifest update from `java-srping-2` CD workflow.
+          branch: chore/cd-update-image-java-srping-2
+          base: main
+          delete-branch: true
+          add-paths: |
+            apps/java-srping-2/kustomization.yaml
+            apps/java-srping-2/manifests/namespace.yaml
+            apps/java-srping-2/manifests/service.yaml
+            apps/java-srping-2/manifests/deployment.yaml
+            apps/java-srping-2/manifests/ingress.yaml
+
+      - name: Enable auto-merge for GitOps PR
+        if: steps.manifest_changes.outputs.changed == 'true' && steps.create_pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITOPS_REPO_TOKEN }}
+          PR_NUMBER: ${{ steps.create_pr.outputs.pull-request-number }}
+        shell: bash
+        run: |
+          if ! gh pr merge "$PR_NUMBER" --auto --squash --repo "$GITOPS_REPO"; then
+            echo "Auto-merge is unavailable. Trying immediate squash merge."
+            gh pr merge "$PR_NUMBER" --squash --repo "$GITOPS_REPO" || \
+              echo "Merge is still pending. Please merge PR #$PR_NUMBER manually."
+          fi

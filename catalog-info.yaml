@@ -1,0 +1,23 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: java-srping-2
+  description: Backstage 템플릿으로 생성된 Java 웹 프로젝트 (Apache + Spring Boot + MAVEN)
+  annotations:
+    backstage.io/techdocs-ref: dir:.
+    github.com/project-slug: SAMJOYAP/java-srping-2
+    argocd/app-name: java-srping-2
+    backstage.io/kubernetes-cluster: ALREADY11-EKS
+    backstage.io/kubernetes-label-selector: 'entity-id=java-srping-2'
+    backstage.io/kubernetes-namespace: java-srping-2
+  links:
+    - url: https://github.com/SAMJOYAP/java-srping-2
+      title: 저장소
+      icon: github
+    - url: https://github.com/SAMJOYAP/java-srping-2/actions
+      title: GitHub Actions
+      icon: github
+spec:
+  type: service
+  owner: platform-team
+  lifecycle: experimental
